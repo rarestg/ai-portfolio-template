@@ -7,6 +7,41 @@ driven from two content files so you never touch the app code to personalize it.
 The template ships with a fictional "Jordan Ellis" persona so it runs green out of the box. Replace
 that content with your own (an agent can do it for you) and deploy.
 
+## See it in action
+
+<table>
+  <tr>
+    <td colspan="6" align="center">
+      <a href="docs/images/portfolio/landing.png"><img src="docs/images/portfolio/landing.png" alt="Personalized portfolio landing page" width="100%"></a><br>
+      <sub><b>Personalized landing page:</b> experience, proof points, and calls to action at a glance.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <a href="docs/images/portfolio/chat-1.png"><img src="docs/images/portfolio/chat-1.png" alt="AI recruiter chat answering a question about experience" width="100%"></a><br>
+      <sub><b>Grounded answers:</b> ask about experience, projects, or role fit.</sub>
+    </td>
+    <td colspan="2" align="center">
+      <a href="docs/images/portfolio/chat-2-tool.png"><img src="docs/images/portfolio/chat-2-tool.png" alt="AI recruiter chat showing a weather tool result" width="100%"></a><br>
+      <sub><b>Live tools:</b> structured tool results render directly in the conversation.</sub>
+    </td>
+    <td colspan="2" align="center">
+      <a href="docs/images/portfolio/chat-3-tool.png"><img src="docs/images/portfolio/chat-3-tool.png" alt="AI recruiter chat showing a simulated contact handoff" width="100%"></a><br>
+      <sub><b>Contact handoff:</b> turn recruiter interest into a direct follow-up.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="3" align="center">
+      <a href="docs/images/portfolio/jd-input.png"><img src="docs/images/portfolio/jd-input.png" alt="Job description fit-check input" width="100%"></a><br>
+      <sub><b>Paste a job description:</b> provide the full posting for a useful comparison.</sub>
+    </td>
+    <td colspan="3" align="center">
+      <a href="docs/images/portfolio/jd-output.png"><img src="docs/images/portfolio/jd-output.png" alt="Evidence-backed job fit assessment" width="100%"></a><br>
+      <sub><b>Get an honest assessment:</b> see evidence, gaps, confidence, and a recommended next step.</sub>
+    </td>
+  </tr>
+</table>
+
 ## Set it up with your agent
 
 The fastest path is to let an AI coding agent (Claude Code or OpenAI Codex) personalize and deploy
