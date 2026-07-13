@@ -1,15 +1,16 @@
 /* eslint-disable import/no-unresolved */
-import { generateText, Output } from 'ai'
+import { generateText, Output, stepCountIs, streamText, tool } from 'ai'
 import { AiGatewayUnauthorizedError } from 'ai-gateway-provider'
 import { describe, expect, it } from 'bun:test'
 import { z } from 'zod'
 import {
-  createGatewayChatStructuredModel,
-  createTextGatewayModel,
+  createStructuredModel,
+  createTextModel,
   isAiGatewayAuthError,
   ModelAttemptTimeoutError,
   resolveAiGatewayApiSettings,
-  resolveAiGatewayProviderConfig,
+  resolveGoogleGatewayRuntime,
+  resolveModelRuntime,
   withModelFallback,
 } from './model-utils'
 
@@ -44,7 +45,7 @@ const createChatCompletionResponse = (model: string, content: unknown) =>
     }
   )
 
-describe('resolveAiGatewayProviderConfig', () => {
+describe('resolveGoogleGatewayRuntime', () => {
   it('extracts account and gateway ids from the current compat base URL shape', () => {
     expect(
       resolveAiGatewayApiSettings({
@@ -59,7 +60,7 @@ describe('resolveAiGatewayProviderConfig', () => {
   })
 
   it('returns a reusable provider config for valid compat URLs', () => {
-    const provider = resolveAiGatewayProviderConfig({
+    const provider = resolveGoogleGatewayRuntime({
       apiKey: GATEWAY_API_KEY,
       baseURL: GATEWAY_LOCATOR_URL,
     })
@@ -69,9 +70,46 @@ describe('resolveAiGatewayProviderConfig', () => {
 
   it('returns undefined for invalid compat URLs', () => {
     expect(
-      resolveAiGatewayProviderConfig({
+      resolveGoogleGatewayRuntime({
         apiKey: GATEWAY_API_KEY,
         baseURL: 'https://gateway.example.com/not-compat',
+      })
+    ).toBeUndefined()
+  })
+})
+
+describe('resolveModelRuntime', () => {
+  it('builds a Workers AI runtime without a Google API key', () => {
+    const runtime = resolveModelRuntime({
+      AI: { run: async () => ({}) } as unknown as Ai,
+      AI_PROVIDER: 'workers-ai',
+      CF_AI_BASE_URL: GATEWAY_LOCATOR_URL,
+    })
+
+    expect(runtime?.provider).toBe('workers-ai')
+    if (!runtime) throw new Error('Expected Workers AI runtime')
+
+    const model = createTextModel(runtime, '@cf/zai-org/glm-4.7-flash')
+    expect(model.provider).toBe('workersai.chat')
+    expect(model.modelId).toBe('@cf/zai-org/glm-4.7-flash')
+  })
+
+  it('keeps Google Gateway available behind the provider switch', () => {
+    const runtime = resolveModelRuntime({
+      AI_PROVIDER: 'google-gateway',
+      CF_AI_GATEWAY_TOKEN: GATEWAY_API_KEY,
+      CF_AI_BASE_URL: GATEWAY_LOCATOR_URL,
+    })
+
+    expect(runtime?.provider).toBe('google-gateway')
+  })
+
+  it('rejects unknown provider values', () => {
+    expect(
+      resolveModelRuntime({
+        AI: { run: async () => ({}) } as unknown as Ai,
+        AI_PROVIDER: 'unknown',
+        CF_AI_BASE_URL: GATEWAY_LOCATOR_URL,
       })
     ).toBeUndefined()
   })
@@ -101,7 +139,7 @@ const createGoogleGenerateContentResponse = (text: string) =>
 
 describe('gateway model helpers', () => {
   const getProvider = () => {
-    const provider = resolveAiGatewayProviderConfig({
+    const provider = resolveGoogleGatewayRuntime({
       apiKey: GATEWAY_API_KEY,
       baseURL: GATEWAY_LOCATOR_URL,
     })
@@ -112,14 +150,14 @@ describe('gateway model helpers', () => {
   }
 
   it('builds text models on the native Google provider with the gateway prefix stripped', () => {
-    const model = createTextGatewayModel(getProvider(), 'google-ai-studio/gemini-3.1-flash-lite')
+    const model = createTextModel(getProvider(), 'google-ai-studio/gemini-3.1-flash-lite')
 
     expect(model.provider).toBe('google.generative-ai')
     expect(model.modelId).toBe('gemini-3.1-flash-lite')
   })
 
   it('passes an already-bare model id through unchanged', () => {
-    const model = createTextGatewayModel(getProvider(), 'gemini-3.1-flash-lite')
+    const model = createTextModel(getProvider(), 'gemini-3.1-flash-lite')
 
     expect(model.provider).toBe('google.generative-ai')
     expect(model.modelId).toBe('gemini-3.1-flash-lite')
@@ -139,7 +177,7 @@ describe('gateway model helpers', () => {
 
     try {
       const result = await generateText({
-        model: createTextGatewayModel(provider, [
+        model: createTextModel(provider, [
           'google-ai-studio/gemini-3.1-flash-lite',
           'google-ai-studio/gemini-3-flash-preview',
         ]),
@@ -168,7 +206,7 @@ describe('gateway model helpers', () => {
   })
 
   it('builds the production structured model through the universal gateway path', async () => {
-    const provider = resolveAiGatewayProviderConfig({
+    const provider = resolveGoogleGatewayRuntime({
       apiKey: GATEWAY_API_KEY,
       baseURL: GATEWAY_LOCATOR_URL,
     })
@@ -191,13 +229,9 @@ describe('gateway model helpers', () => {
 
     try {
       const result = await generateText({
-        model: createGatewayChatStructuredModel(
-          provider,
-          'google-ai-studio/gemini-3-flash-preview',
-          {
-            supportsStructuredOutputs: true,
-          }
-        ),
+        model: createStructuredModel(provider, 'google-ai-studio/gemini-3-flash-preview', {
+          supportsStructuredOutputs: true,
+        }),
         prompt: 'Return ok',
         maxRetries: 0,
         output: Output.object({
@@ -230,6 +264,163 @@ describe('gateway model helpers', () => {
   })
 })
 
+describe('Workers AI model helpers', () => {
+  const createRuntime = (
+    run: (model: string, inputs: Record<string, unknown>, options: AiOptions) => Promise<unknown>
+  ) => {
+    const runtime = resolveModelRuntime({
+      AI: { run: run as unknown as Ai['run'] } as Ai,
+      AI_PROVIDER: 'workers-ai',
+      CF_AI_BASE_URL: GATEWAY_LOCATOR_URL,
+    })
+    if (!runtime || runtime.provider !== 'workers-ai') {
+      throw new Error('Expected Workers AI runtime')
+    }
+    return runtime
+  }
+
+  it('passes structured-output schemas through the Workers AI binding', async () => {
+    const calls: Array<{ model: string; inputs: Record<string, unknown>; options: AiOptions }> = []
+    const runtime = createRuntime(async (model, inputs, options) => {
+      calls.push({ model, inputs, options })
+      return {
+        choices: [
+          {
+            message: { role: 'assistant', content: JSON.stringify({ ok: true }) },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }
+    })
+
+    const result = await generateText({
+      model: createStructuredModel(runtime, '@cf/zai-org/glm-4.7-flash'),
+      prompt: 'Return ok',
+      maxRetries: 0,
+      output: Output.object({
+        schema: z.object({ ok: z.boolean() }),
+        name: 'test_object',
+      }),
+    })
+
+    expect(result.output).toEqual({ ok: true })
+    expect(calls[0].model).toBe('@cf/zai-org/glm-4.7-flash')
+    expect(calls[0].options.gateway?.id).toBe('gateway')
+    expect(calls[0].inputs.response_format).toMatchObject({
+      type: 'json_schema',
+      json_schema: { title: 'test_object' },
+    })
+  })
+
+  it('falls back to GLM when Gemma fails before returning a stream', async () => {
+    const calls: string[] = []
+    const runtime = createRuntime(async (model) => {
+      calls.push(model)
+      if (model === '@cf/google/gemma-4-26b-a4b-it') throw new Error('Gemma unavailable')
+      return {
+        choices: [
+          {
+            message: { role: 'assistant', content: 'GLM fallback.' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+      }
+    })
+
+    const result = streamText({
+      model: createTextModel(runtime, runtime.candidates),
+      prompt: 'Say which model answered.',
+      maxRetries: 0,
+    })
+
+    expect(await result.text).toBe('GLM fallback.')
+    expect(calls).toEqual(['@cf/google/gemma-4-26b-a4b-it', '@cf/zai-org/glm-4.7-flash'])
+  })
+
+  it('does not call GLM when Gemma returns a stream successfully', async () => {
+    const calls: string[] = []
+    const runtime = createRuntime(async (model) => {
+      calls.push(model)
+      return {
+        choices: [
+          {
+            message: { role: 'assistant', content: 'Gemma primary.' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+      }
+    })
+
+    const result = streamText({
+      model: createTextModel(runtime, runtime.candidates),
+      prompt: 'Say which model answered.',
+      maxRetries: 0,
+    })
+
+    expect(await result.text).toBe('Gemma primary.')
+    expect(calls).toEqual(['@cf/google/gemma-4-26b-a4b-it'])
+  })
+
+  it('preserves tool-call ids across a Workers AI continuation', async () => {
+    const calls: Array<Record<string, unknown>> = []
+    const runtime = createRuntime(async (_model, inputs) => {
+      calls.push(inputs)
+      if (calls.length === 1) {
+        return {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'call_weather_1',
+                    type: 'function',
+                    function: { name: 'getWeather', arguments: '{"city":"Seattle"}' },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }
+      }
+
+      return {
+        choices: [
+          {
+            message: { role: 'assistant', content: 'Sunny.' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }
+    })
+
+    const result = await generateText({
+      model: createTextModel(runtime, '@cf/zai-org/glm-4.7-flash'),
+      prompt: 'Weather?',
+      tools: {
+        getWeather: tool({
+          inputSchema: z.object({ city: z.string() }),
+          execute: async ({ city }) => ({ city, condition: 'Sunny' }),
+        }),
+      },
+      stopWhen: stepCountIs(2),
+    })
+
+    expect(result.text).toBe('Sunny.')
+    const continuation = calls[1].messages as Array<Record<string, unknown>>
+    expect(continuation).toContainEqual(
+      expect.objectContaining({ role: 'tool', tool_call_id: 'call_weather_1' })
+    )
+  })
+})
+
 describe('withModelFallback perAttemptTimeoutMs', () => {
   // Never resolves, so the per-attempt timeout is what settles the attempt (no
   // orphan timers left running after the test).
@@ -238,12 +429,12 @@ describe('withModelFallback perAttemptTimeoutMs', () => {
   it('fails over to the next model when a model exceeds the per-attempt timeout', async () => {
     const attempted: string[] = []
     const result = await withModelFallback(
-      undefined,
+      ['slow-model', 'fast-model'],
       async (model) => {
         attempted.push(model)
         return model === 'slow-model' ? hangForever() : 'fast-result'
       },
-      { candidates: ['slow-model', 'fast-model'], perAttemptTimeoutMs: 20 }
+      { perAttemptTimeoutMs: 20 }
     )
 
     expect(result).toBe('fast-result')
@@ -253,7 +444,7 @@ describe('withModelFallback perAttemptTimeoutMs', () => {
   it('aborts the timed-out attempt so the model call is cancelled, not orphaned', async () => {
     const signals = new Map<string, AbortSignal | undefined>()
     const result = await withModelFallback(
-      undefined,
+      ['slow-model', 'fast-model'],
       (model, abortSignal) => {
         signals.set(model, abortSignal)
         if (model !== 'slow-model') {
@@ -271,7 +462,7 @@ describe('withModelFallback perAttemptTimeoutMs', () => {
           )
         })
       },
-      { candidates: ['slow-model', 'fast-model'], perAttemptTimeoutMs: 20 }
+      { perAttemptTimeoutMs: 20 }
     )
 
     expect(result).toBe('fast-result')
@@ -282,8 +473,7 @@ describe('withModelFallback perAttemptTimeoutMs', () => {
 
   it('throws ModelAttemptTimeoutError fast when the last model also times out', async () => {
     const startedAt = Date.now()
-    const attempt = withModelFallback(undefined, () => hangForever(), {
-      candidates: ['slow-a', 'slow-b'],
+    const attempt = withModelFallback(['slow-a', 'slow-b'], () => hangForever(), {
       perAttemptTimeoutMs: 20,
     })
 
@@ -295,12 +485,12 @@ describe('withModelFallback perAttemptTimeoutMs', () => {
   it('returns the first model result when it responds within the timeout', async () => {
     const attempted: string[] = []
     const result = await withModelFallback(
-      undefined,
+      ['first', 'second'],
       async (model) => {
         attempted.push(model)
         return 'ok'
       },
-      { candidates: ['first', 'second'], perAttemptTimeoutMs: 100 }
+      { perAttemptTimeoutMs: 100 }
     )
 
     expect(result).toBe('ok')

@@ -99,6 +99,7 @@ const makeEnv = (
 ): Env =>
   ({
     APP_CONTROLLER: buildAppControllerNamespace({ controller }),
+    AI_PROVIDER: 'google-gateway',
     ...overrides,
   }) as Env
 
@@ -251,6 +252,11 @@ const googleTextChunk = (text: string) => ({
   usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
 })
 
+const workersAiSseStream = (chunks: unknown[]) =>
+  new Response(
+    [...chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`), 'data: [DONE]\n\n'].join('')
+  ).body!
+
 const googleFunctionCallChunk = (name: string, args: unknown, thoughtSignature: string) => ({
   candidates: [
     {
@@ -309,7 +315,7 @@ const readFinalUiMessage = async (chunks: UIMessageChunk[]): Promise<UIMessage> 
 }
 
 const AI_ENV = {
-  CF_AI_API_KEY: GATEWAY_API_KEY,
+  CF_AI_GATEWAY_TOKEN: GATEWAY_API_KEY,
   CF_AI_BASE_URL: GATEWAY_BASE_URL,
 } as Partial<Env>
 
@@ -774,6 +780,34 @@ describe('/api/chat streaming', () => {
         expect(request.query?.contents?.[0]?.role).toBe('user')
       }
     )
+  })
+
+  it('filters model reasoning from the client stream', async () => {
+    const response = await postChat(
+      makeEnv({
+        AI_PROVIDER: 'workers-ai',
+        AI: {
+          run: async () =>
+            workersAiSseStream([
+              { choices: [{ delta: { reasoning: 'private reasoning' } }] },
+              { choices: [{ delta: { content: 'Hello!' } }] },
+              {
+                choices: [{ delta: {}, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+              },
+            ]),
+        } as unknown as Ai,
+        CF_AI_BASE_URL: GATEWAY_BASE_URL,
+      }),
+      { messages: [userMessage('u-reasoning', 'hi')] }
+    )
+
+    expect(response.status).toBe(200)
+    const chunks = await parseUiMessageChunks(response)
+    expect(chunks.some((chunk) => chunk.type.startsWith('reasoning-'))).toBe(false)
+
+    const finalMessage = await readFinalUiMessage(chunks)
+    expect(finalMessage.parts.find((part) => part.type === 'text')?.text).toBe('Hello!')
   })
 
   it('carries the Gemini thought signature and tool result through a get_weather continuation', async () => {

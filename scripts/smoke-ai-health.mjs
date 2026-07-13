@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 
 // Post-deploy smoke test: hit the DEPLOYED Worker's GET /api/health/ai and fail
-// loudly (exit 1) if the AI gateway auth path is not live. This is the guardrail
-// that stops a stale CF_AI_API_KEY from surviving a deploy silently. It cannot
+// loudly (exit 1) if the selected AI runtime is not live. This is the guardrail
+// that stops stale selected-runtime configuration from surviving a deploy silently. It cannot
 // prevent a bad deploy, only surface it immediately after, with retries for edge
 // propagation lag.
 //
@@ -14,7 +14,7 @@ import { resolve } from 'node:path'
 
 const ATTEMPTS = 5
 const RETRY_DELAY_MS = 3000
-const REQUEST_TIMEOUT_MS = 12_000
+const REQUEST_TIMEOUT_MS = 20_000
 
 const parseArgs = (argv) => {
   const args = { url: undefined }
@@ -63,10 +63,10 @@ const diagnoseFailure = (last) => {
   }
   const code = typeof last?.body === 'object' ? last.body?.code : undefined
   if (code === 'AI_GATEWAY_AUTH_FAILURE') {
-    return 'Gateway auth failed — likely a stale/invalid CF_AI_API_KEY on the deployed Worker.'
+    return 'Gateway auth failed — likely a stale/invalid CF_AI_GATEWAY_TOKEN on the deployed Worker.'
   }
   if (code === 'AI_NOT_CONFIGURED') {
-    return 'AI gateway config is missing/malformed (CF_AI_API_KEY / CF_AI_BASE_URL) on the deployed Worker.'
+    return 'The selected AI runtime is missing required binding, locator, or authentication configuration.'
   }
   if (!last?.status) {
     return 'The endpoint was unreachable (network/DNS/propagation).'

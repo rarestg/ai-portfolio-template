@@ -20,8 +20,8 @@ Covers the request flow, validation boundaries, tool patterns, and where transpo
 
 ### ai-model-strategy.md
 
-Current model policy: the runtime model order and the deliberate split between the native-provider
-chat path and the compat structured-output fit path.
+Current model policy: provider profiles, the Workers AI binding path, and Google native-chat plus
+compat structured-output paths.
 
 ### structured-output-prompt-guidelines.md
 

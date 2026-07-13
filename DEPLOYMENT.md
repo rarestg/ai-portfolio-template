@@ -38,20 +38,19 @@ bunx wrangler login
 # 2. First publish (creates the Worker; secrets not set yet).
 bun run deploy:init
 
-# 3. Set required secrets (you run these interactively; secret values are entered at the
+# 3. Set the required secret (you run this interactively; the value is entered at the
 #    Wrangler prompt, not stored in the repo).
-bunx wrangler secret put CF_AI_API_KEY
 bunx wrangler secret put SECURITY_HMAC_SECRET
 
-# 4. Confirm both required secrets exist (predeploy skips remote secret checks under
+# 4. Confirm the required secret exists (predeploy skips remote secret checks under
 #    `wrangler login`, so verify by hand), then do the real deploy in the same terminal.
-bunx wrangler secret list   # expect CF_AI_API_KEY and SECURITY_HMAC_SECRET
+bunx wrangler secret list   # expect SECURITY_HMAC_SECRET
 SMOKE_BASE_URL=https://<name>.<subdomain>.workers.dev bun run deploy
 ```
 
-`deploy:init` publishes the Worker before secrets exist, so the AI chat and fit-check are
+`deploy:init` publishes the Worker before `SECURITY_HMAC_SECRET` exists, so protected AI surfaces are
 non-functional until step 3 (the static page still renders). It is a one-time bootstrap. After that,
-`bun run deploy` is your normal loop.
+`bun run deploy` is your normal loop. If `AI_PROVIDER=google-gateway`, also set `CF_AI_GATEWAY_TOKEN`.
 
 ### Normal deploy
 
@@ -73,8 +72,11 @@ SMOKE_BASE_URL=https://<name>.<subdomain>.workers.dev bun run deploy
   `wrangler deploy --strict`, then prints the secret-setup instructions and runs a best-effort smoke
   check. Use once to create the Worker; use `bun run deploy` thereafter.
 - `bun run deploy` - `predeploy:validate` + build + `wrangler deploy --strict` + `smoke:ai`.
-- `bun run smoke:ai` - probes `GET /api/health/ai` on the deployed Worker and fails loudly if the AI
-  gateway auth path is not live. Point it with `--url <base>` or `SMOKE_BASE_URL`.
+- `bun run smoke:ai` - probes `GET /api/health/ai` on the deployed Worker and fails loudly if the
+  selected AI runtime is not live. Point it with `--url <base>` or `SMOKE_BASE_URL`.
+- `bun run smoke:ai:online` - opt-in paid verification of health, chat streaming, Workers tool
+  continuation, and structured fit output. It skips unless `SMOKE_BASE_URL` and `AI_HEALTH_TOKEN`
+  are provided.
 
 ## AI Gateway setup
 
@@ -82,23 +84,53 @@ The Worker routes all live AI traffic through a Cloudflare AI Gateway.
 
 1. In the Cloudflare dashboard, create an **AI Gateway**. Note its **account id** and **gateway
    slug**.
-2. Ensure inference is funded: either
+2. The default `workers-ai` provider uses the Worker `AI` binding and needs no provider API key.
+   Workers AI usage is billed to the Cloudflare account.
+3. For the optional `google-gateway` provider, ensure inference is funded: either
    [Unified Billing](https://developers.cloudflare.com/ai-gateway/features/unified-billing/) credits,
    or a stored provider key via
    [Bring Your Own Keys](https://developers.cloudflare.com/ai-gateway/configuration/bring-your-own-keys/).
-   The default models are `google-ai-studio/*`, so a BYOK key must be a **Google AI Studio** key.
-3. Create an
+   Its models are `google-ai-studio/*`, so a BYOK key must be a **Google AI Studio** key. To configure
+   BYOK:
+   1. Create the key at [Google AI Studio](https://aistudio.google.com/api-keys).
+   2. In Cloudflare, go to **AI > AI Gateway > select the gateway > Provider Keys > Add API Key**.
+   3. Choose **Google AI Studio**, paste the Google key, and save it.
+
+   This Google provider key stays in Cloudflare and is not an application environment variable.
+
+4. For `google-gateway`, create an
    [Authenticated Gateway](https://developers.cloudflare.com/ai-gateway/configuration/authentication/)
-   token. This token is what you set as the `CF_AI_API_KEY` secret.
-4. In `wrangler.jsonc`, replace the sentinel segments of `CF_AI_BASE_URL`
+   token. This separate Cloudflare token is what you set as the `CF_AI_GATEWAY_TOKEN` secret; do not
+   put the Google AI Studio key in `CF_AI_GATEWAY_TOKEN`.
+5. In `wrangler.jsonc`, replace the sentinel segments of `CF_AI_BASE_URL`
    (`REPLACE_WITH_ACCOUNT_ID` / `REPLACE_WITH_GATEWAY_SLUG`) with your account id and gateway slug.
    Keep the trailing `/compat`; the Worker parses this compat-shaped locator for the ids and
    `predeploy:validate` refuses to deploy while the sentinel is present.
+
+## Online AI verification
+
+For an explicit paid integration check, keep `REQUIRE_TURNSTILE=false`, set the optional
+`AI_HEALTH_TOKEN` Worker secret, and run:
+
+```bash
+SMOKE_BASE_URL=https://<name>.<subdomain>.workers.dev \
+AI_HEALTH_TOKEN=<matching-health-token> \
+AI_PROVIDER=workers-ai \
+bun run smoke:ai:online
+```
+
+The script skips without both URL and health token. It verifies authenticated health, a real chat
+stream with no reasoning events, a Workers weather-tool continuation, and schema-valid fit output.
+Set `AI_PROVIDER=google-gateway` to verify Google health, chat, and fit. To test Google BYOK, use a
+dedicated gateway without Unified Billing: the check should fail before its Google provider key is
+stored and pass after adding the key under **AI > AI Gateway > Provider Keys**; no Worker redeploy is
+required.
 
 ## What lives where
 
 | Variable                                                                             | Where it lives                            | When it is needed                           | Notes                                                                                                                                                                                       |
 | ------------------------------------------------------------------------------------ | ----------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AI_PROVIDER`                                                                        | `wrangler.jsonc`; `.dev.vars` locally     | Required runtime var                        | `workers-ai` (default) or `google-gateway`. Provider-specific model chains live in `shared/models.ts`.                                                                                      |
 | `CF_AI_BASE_URL`                                                                     | `wrangler.jsonc`; `.dev.vars` locally     | Required runtime var                        | AI Gateway locator. Ships as a sentinel you must replace. Keep the `/compat` suffix.                                                                                                        |
 | `SESSION_COOKIE_NAME`, `SESSION_COOKIE_MAX_AGE_SECONDS`                              | `wrangler.jsonc`                          | Required runtime vars                       | Source-controlled Worker vars.                                                                                                                                                              |
 | `RATE_LIMIT_WINDOW_SECONDS`, `CHAT_RATE_LIMIT_PER_TENANT`, `CHAT_RATE_LIMIT_PER_IP`  | `wrangler.jsonc`                          | Required runtime vars                       | Rate-limit tuning. Change here, then redeploy.                                                                                                                                              |
@@ -106,7 +138,7 @@ The Worker routes all live AI traffic through a Cloudflare AI Gateway.
 | `MAX_CHAT_REQUEST_BYTES`, `MAX_FIT_ANALYZE_BYTES`, `MAX_CLIENT_ERROR_BYTES`          | `wrangler.jsonc`                          | Required runtime vars                       | Request-size caps.                                                                                                                                                                          |
 | `REQUIRE_TURNSTILE`                                                                  | `wrangler.jsonc`                          | Required runtime var                        | Must be `"true"`/`"false"`. Set `"true"` only when both the server secret and frontend site key are ready.                                                                                  |
 | `ALLOWED_ORIGINS`                                                                    | `wrangler.jsonc` (optional)               | Optional runtime var                        | Only needed for split-host / custom-domain cross-origin access. Same-origin `workers.dev` does not need it.                                                                                 |
-| `CF_AI_API_KEY`                                                                      | Wrangler secret; `.dev.vars` locally      | Required runtime secret                     | The Authenticated Gateway token.                                                                                                                                                            |
+| `CF_AI_GATEWAY_TOKEN`                                                                | Wrangler secret; `.dev.vars` locally      | Only for `AI_PROVIDER=google-gateway`       | The Authenticated Gateway token. Workers AI uses the `AI` binding instead.                                                                                                                  |
 | `SECURITY_HMAC_SECRET`                                                               | Wrangler secret; `.dev.vars` locally      | Required runtime secret                     | Signs tenant cookie identity and challenge leases. Use a long random string.                                                                                                                |
 | `VITE_TURNSTILE_SITE_KEY`                                                            | Shell/CI or `.env.local` (Vite build env) | Required only when `REQUIRE_TURNSTILE=true` | Build-time only, baked into the frontend bundle. `predeploy:validate` requires a non-empty value; it does not distinguish real from test keys, so set your production key for real deploys. |
 | `TURNSTILE_SECRET_KEY`                                                               | Wrangler secret; `.dev.vars` locally      | Required only when `REQUIRE_TURNSTILE=true` | Server-side Turnstile secret.                                                                                                                                                               |
@@ -123,8 +155,10 @@ values go in the gitignored `.dev.vars`.
 
 ```bash
 # Required
-bunx wrangler secret put CF_AI_API_KEY
 bunx wrangler secret put SECURITY_HMAC_SECRET
+
+# Only for AI_PROVIDER=google-gateway
+bunx wrangler secret put CF_AI_GATEWAY_TOKEN
 
 # Turnstile (only if REQUIRE_TURNSTILE=true)
 bunx wrangler secret put TURNSTILE_SECRET_KEY

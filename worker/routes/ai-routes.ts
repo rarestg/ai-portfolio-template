@@ -7,19 +7,14 @@ import {
   fitAssessmentResultSchema,
   type FitAssessmentErrorCode,
 } from '../../shared/fit-analysis'
-import {
-  DEFAULT_CHAT_MODEL,
-  FIT_ANALYSIS_MODELS,
-  getChatModelFallbackChain,
-} from '../../shared/models'
 import type { Env } from '../core-utils'
 import {
-  createGatewayChatStructuredModel,
-  createTextGatewayModel,
+  createStructuredModel,
+  createTextModel,
   logAiFailure,
-  resolveAiGatewayProviderConfig,
+  resolveModelRuntime,
   withModelFallback,
-  type AiGatewayProviderConfig,
+  type ModelRuntime,
 } from '../model-utils'
 import {
   applyResponseHeaders,
@@ -67,10 +62,10 @@ type AiRouteGuardResult<TBody> =
       failure: AiRouteFailure
     }
 
-type AiProviderResult =
+type AiRuntimeResult =
   | {
       ok: true
-      config: AiGatewayProviderConfig
+      runtime: ModelRuntime
     }
   | {
       ok: false
@@ -182,14 +177,9 @@ const guardAiRouteRequest = async <TBody>(
   }
 }
 
-const getAiProvider = (
-  c: AppContext,
-  unavailableCode?: FitAssessmentErrorCode
-): AiProviderResult => {
-  const apiKey = c.env.CF_AI_API_KEY?.trim()
-  const baseURL = c.env.CF_AI_BASE_URL?.trim()
-  const providerConfig = resolveAiGatewayProviderConfig({ apiKey, baseURL })
-  if (!providerConfig) {
+const getAiRuntime = (c: AppContext, unavailableCode?: FitAssessmentErrorCode): AiRuntimeResult => {
+  const runtime = resolveModelRuntime(c.env)
+  if (!runtime) {
     return {
       ok: false,
       failure: createAiRouteFailure(503, 'AI integration is not configured', unavailableCode),
@@ -198,7 +188,7 @@ const getAiProvider = (
 
   return {
     ok: true,
-    config: providerConfig,
+    runtime,
   }
 }
 
@@ -207,27 +197,37 @@ const createRetryableError = (message: string): Error & { isRetryable: true } =>
     isRetryable: true as const,
   })
 
-// One-shot AI calls should never hang on a slow model. Gemini answers in well
-// under this; a slower model fails over (or fails fast on the last attempt) so the
-// recruiter UX degrades gracefully instead of stalling.
+// One-shot AI calls should never hang on a slow model. A slower model fails over
+// (or fails fast on the last attempt); Workers fit is capped at 30s per model,
+// 60s across its two-model chain.
 const ONE_SHOT_MODEL_TIMEOUT_MS = 15_000
+const WORKERS_AI_PRIMARY_TIMEOUT_MS = 30_000
+const WORKERS_AI_FALLBACK_TIMEOUT_MS = 30_000
 
 const isStructuredFitAssessmentError = (error: unknown): boolean =>
   NoObjectGeneratedError.isInstance(error) || error instanceof ZodError
 
-export const getStructuredFitAssessment = async (provider: AiGatewayProviderConfig, jd: string) => {
+export const getStructuredFitAssessment = async (
+  runtime: ModelRuntime,
+  jd: string,
+  requestSignal?: AbortSignal
+) => {
   // Keep helper-route fallback app-side and disable AI SDK internal retries so
   // one-shot requests still fail over across the shared model order predictably.
   return withModelFallback(
-    undefined,
+    runtime.candidates,
     async (model, abortSignal) => {
+      requestSignal?.throwIfAborted()
       const result = await generateText({
-        model: createGatewayChatStructuredModel(provider, model, {
+        model: createStructuredModel(runtime, model, {
           supportsStructuredOutputs: true,
         }),
         system: SYSTEM_PROMPTS.FIT_ASSESSOR,
         prompt: `Analyze fit for this JD:\n${jd}`,
-        abortSignal,
+        abortSignal:
+          requestSignal && abortSignal
+            ? AbortSignal.any([requestSignal, abortSignal])
+            : (requestSignal ?? abortSignal),
         maxRetries: 0,
         output: Output.object({
           schema: fitAssessmentResultSchema,
@@ -244,18 +244,25 @@ export const getStructuredFitAssessment = async (provider: AiGatewayProviderConf
       return result.output
     },
     {
-      candidates: FIT_ANALYSIS_MODELS,
       isRetriableError: isStructuredFitAssessmentError,
-      perAttemptTimeoutMs: ONE_SHOT_MODEL_TIMEOUT_MS,
+      perAttemptTimeoutMs:
+        runtime.provider === 'workers-ai'
+          ? (model) =>
+              model === runtime.candidates[0]
+                ? WORKERS_AI_PRIMARY_TIMEOUT_MS
+                : WORKERS_AI_FALLBACK_TIMEOUT_MS
+          : ONE_SHOT_MODEL_TIMEOUT_MS,
     }
   )
 }
 
-// Liveness probe for the AI gateway auth path. A real 1-token completion is the
-// only fully representative check that CF_AI_API_KEY still authenticates; a
-// SUCCESS is cached so repeated monitor/smoke hits cost at most one probe per TTL.
+// Liveness probe for the selected AI runtime. A real 1-token completion is the
+// only fully representative check; a SUCCESS is cached so repeated monitor/smoke
+// hits cost at most one probe per TTL.
 const AI_HEALTH_CACHE_TTL_MS = 60_000
 const AI_HEALTH_PROBE_TIMEOUT_MS = 8_000
+const WORKERS_AI_HEALTH_PRIMARY_TIMEOUT_MS = 5_000
+const WORKERS_AI_HEALTH_FALLBACK_TIMEOUT_MS = 12_000
 
 type AiHealthSnapshot = {
   at: number
@@ -268,25 +275,43 @@ type AiHealthSnapshot = {
 // isolate instead of re-probing, and would stretch a fixed key's recovery window.
 let cachedAiHealth: AiHealthSnapshot | null = null
 
-// Probe the SAME ordered model chain production traffic uses (gateway-side
-// fallback), not just the primary: a primary-model-only outage that chat and
-// fit analysis survive via fallback must not read as "AI down" — and must
-// not fail deploys. A gateway-auth drift still fails identically either way,
-// because the key gates every model behind the gateway.
-const probeAiGatewayHealth = async (
-  provider: AiGatewayProviderConfig
+// Probe the same ordered model chain production traffic uses, not just the
+// primary. Workers attempts are app-side so the health response can name the
+// actual winner; Google retains Gateway-side fallback.
+const probeAiHealth = async (
+  runtime: ModelRuntime
 ): Promise<{ latencyMs: number; model: string }> => {
   const startedAt = Date.now()
-  const result = await generateText({
-    model: createTextGatewayModel(provider, getChatModelFallbackChain(DEFAULT_CHAT_MODEL)),
-    prompt: 'ping',
-    maxOutputTokens: 1,
-    maxRetries: 0,
-    abortSignal: AbortSignal.timeout(AI_HEALTH_PROBE_TIMEOUT_MS),
-  })
+  const defaultModel = runtime.candidates[0]
+
+  const probeModel = async (model: string | readonly string[], abortSignal: AbortSignal) => {
+    const result = await generateText({
+      model: createTextModel(runtime, model),
+      prompt: 'ping',
+      maxOutputTokens: 16,
+      maxRetries: 0,
+      abortSignal,
+    })
+    return { model: result.response.modelId || (typeof model === 'string' ? model : defaultModel) }
+  }
+
+  const result =
+    runtime.provider === 'workers-ai'
+      ? await withModelFallback(
+          runtime.candidates,
+          (model, abortSignal) => probeModel(model, abortSignal!),
+          {
+            perAttemptTimeoutMs: (model) =>
+              model === runtime.candidates[0]
+                ? WORKERS_AI_HEALTH_PRIMARY_TIMEOUT_MS
+                : WORKERS_AI_HEALTH_FALLBACK_TIMEOUT_MS,
+          }
+        )
+      : await probeModel(runtime.candidates, AbortSignal.timeout(AI_HEALTH_PROBE_TIMEOUT_MS))
+
   return {
     latencyMs: Date.now() - startedAt,
-    model: result.response.modelId || DEFAULT_CHAT_MODEL,
+    model: result.model,
   }
 }
 
@@ -319,11 +344,8 @@ export const registerAiRoutes = (
       return c.json(cachedAiHealth.body, 200)
     }
 
-    const provider = resolveAiGatewayProviderConfig({
-      apiKey: c.env.CF_AI_API_KEY?.trim(),
-      baseURL: c.env.CF_AI_BASE_URL?.trim(),
-    })
-    if (!provider) {
+    const runtime = resolveModelRuntime(c.env)
+    if (!runtime) {
       // Config-shape problem (missing/malformed key or base URL), not a live-auth failure.
       return c.json(
         {
@@ -336,7 +358,7 @@ export const registerAiRoutes = (
     }
 
     try {
-      const { latencyMs, model } = await probeAiGatewayHealth(provider)
+      const { latencyMs, model } = await probeAiHealth(runtime)
       const body = { success: true, data: { ok: true, model, latencyMs } }
       cachedAiHealth = { at: now, body }
       return c.json(body, 200)
@@ -378,12 +400,16 @@ export const registerAiRoutes = (
         )
       }
 
-      const provider = getAiProvider(c, 'ANALYSIS_UNAVAILABLE')
-      if (provider.ok === false) {
-        return jsonAiRouteFailure(c, provider.failure, true)
+      const runtimeResult = getAiRuntime(c, 'ANALYSIS_UNAVAILABLE')
+      if (runtimeResult.ok === false) {
+        return jsonAiRouteFailure(c, runtimeResult.failure, true)
       }
 
-      const fitAssessment = await getStructuredFitAssessment(provider.config, jd)
+      const fitAssessment = await getStructuredFitAssessment(
+        runtimeResult.runtime,
+        jd,
+        c.req.raw.signal
+      )
       return c.json({
         success: true,
         data: fitAssessment,

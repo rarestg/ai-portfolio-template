@@ -5,11 +5,14 @@ import {
   FIT_ANALYSIS_RESPONSE_SCHEMA_NAME,
   type FitAssessmentResult,
 } from '../../shared/fit-analysis'
-import { FIT_ANALYSIS_MODELS } from '../../shared/models'
+import { getModelIds } from '../../shared/models'
 import type { Env } from '../core-utils'
-import { resolveAiGatewayProviderConfig } from '../model-utils'
+import { resolveGoogleGatewayRuntime, resolveModelRuntime } from '../model-utils'
 import { CTX_CLIENT_IP, CTX_TENANT_ID } from '../security'
 import { getStructuredFitAssessment, registerAiRoutes } from './ai-routes'
+
+const FIT_ANALYSIS_MODELS = getModelIds('google-gateway')
+const WORKERS_AI_MODELS = getModelIds('workers-ai')
 ;(globalThis as typeof globalThis & { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false
 
 const validFitAssessment: FitAssessmentResult = {
@@ -31,7 +34,7 @@ const GATEWAY_PROVIDER = {
   apiKey: GATEWAY_API_KEY,
   baseURL: GATEWAY_BASE_URL,
 }
-const AI_GATEWAY_PROVIDER = resolveAiGatewayProviderConfig(GATEWAY_PROVIDER)
+const AI_GATEWAY_PROVIDER = resolveGoogleGatewayRuntime(GATEWAY_PROVIDER)
 if (!AI_GATEWAY_PROVIDER) {
   throw new Error('Test gateway settings did not parse')
 }
@@ -60,6 +63,7 @@ const buildAppControllerNamespace = (options: { allowRequests?: boolean } = {}) 
 const makeEnv = (overrides: Partial<Env> = {}): Env =>
   ({
     APP_CONTROLLER: buildAppControllerNamespace(),
+    AI_PROVIDER: 'google-gateway',
     ...overrides,
   }) as Env
 
@@ -185,7 +189,129 @@ const requestAnalyzeFit = (
     makeEnv(env)
   )
 
+const requestAiHealth = (env: Partial<Env>) =>
+  createAiRoutesApp().request(
+    'https://portfolio.example.com/api/health/ai',
+    undefined,
+    makeEnv(env)
+  )
+
+describe('/api/health/ai Workers fallback', () => {
+  it('reports GLM when the Gemma probe fails', async () => {
+    const attemptedModels: string[] = []
+    const response = await requestAiHealth({
+      AI_PROVIDER: 'workers-ai',
+      CF_AI_BASE_URL: GATEWAY_BASE_URL,
+      AI: {
+        run: async (model: string) => {
+          attemptedModels.push(model)
+          if (model === WORKERS_AI_MODELS[0]) {
+            throw Object.assign(new Error('temporarily unavailable'), { code: 3040 })
+          }
+          return {
+            choices: [
+              {
+                message: { role: 'assistant', content: 'pong' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }
+        },
+      } as unknown as Ai,
+    })
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      success: true,
+      data: { ok: true, model: WORKERS_AI_MODELS[1] },
+    })
+    expect(attemptedModels).toEqual([...WORKERS_AI_MODELS])
+  })
+})
+
 describe('getStructuredFitAssessment', () => {
+  it('falls back from invalid Gemma output to schema-valid GLM output', async () => {
+    const calls: Array<{ model: string; inputs: Record<string, unknown> }> = []
+    const runtime = resolveModelRuntime({
+      AI_PROVIDER: 'workers-ai',
+      CF_AI_BASE_URL: GATEWAY_BASE_URL,
+      AI: {
+        run: async (model: string, inputs: Record<string, unknown>) => {
+          calls.push({ model, inputs })
+          return {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content:
+                    model === WORKERS_AI_MODELS[0]
+                      ? 'not json'
+                      : JSON.stringify(validFitAssessment),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+          }
+        },
+      } as unknown as Ai,
+    })
+    if (!runtime || runtime.provider !== 'workers-ai') {
+      throw new Error('Expected Workers AI runtime')
+    }
+
+    const result = await getStructuredFitAssessment(runtime, 'Embedded systems JD')
+
+    expect(result).toEqual(validFitAssessment)
+    expect(calls.map(({ model }) => model)).toEqual([...WORKERS_AI_MODELS])
+    expect(calls[1].inputs.response_format).toMatchObject({
+      type: 'json_schema',
+      json_schema: { title: FIT_ANALYSIS_RESPONSE_SCHEMA_NAME },
+    })
+  })
+
+  it('cancels the active Workers attempt without starting fallback when the request aborts', async () => {
+    const attemptedModels: string[] = []
+    let signal: AbortSignal | undefined
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    const runtime = resolveModelRuntime({
+      AI_PROVIDER: 'workers-ai',
+      CF_AI_BASE_URL: GATEWAY_BASE_URL,
+      AI: {
+        run: async (model: string, _inputs: Record<string, unknown>, options: AiOptions) => {
+          attemptedModels.push(model)
+          signal = options.signal
+          markStarted?.()
+          return await new Promise((_, reject) => {
+            options.signal?.addEventListener('abort', () => reject(options.signal?.reason), {
+              once: true,
+            })
+          })
+        },
+      } as unknown as Ai,
+    })
+    if (!runtime || runtime.provider !== 'workers-ai') {
+      throw new Error('Expected Workers AI runtime')
+    }
+
+    const requestController = new AbortController()
+    const result = getStructuredFitAssessment(
+      runtime,
+      'Embedded systems JD',
+      requestController.signal
+    )
+    await started
+    requestController.abort(new Error('request cancelled'))
+
+    await expect(result).rejects.toThrow('request cancelled')
+    expect(signal?.aborted).toBe(true)
+    expect(attemptedModels).toEqual([WORKERS_AI_MODELS[0]])
+  })
+
   it('retries when the first fit model returns non-JSON structured text', async () => {
     await withMockedGatewayFetch(
       (model) =>
@@ -459,7 +585,7 @@ describe('/api/analyze-fit error contract', () => {
       (model) => createChatCompletionResponse(model, JSON.stringify({ verdict: 'Strong Fit' })),
       async (attemptedModels) => {
         const response = await requestAnalyzeFit({
-          CF_AI_API_KEY: GATEWAY_API_KEY,
+          CF_AI_GATEWAY_TOKEN: GATEWAY_API_KEY,
           CF_AI_BASE_URL: GATEWAY_BASE_URL,
         })
 
@@ -481,7 +607,7 @@ describe('/api/analyze-fit success contract', () => {
       (model) => createChatCompletionResponse(model, JSON.stringify(validFitAssessment)),
       async () => {
         const response = await requestAnalyzeFit({
-          CF_AI_API_KEY: GATEWAY_API_KEY,
+          CF_AI_GATEWAY_TOKEN: GATEWAY_API_KEY,
           CF_AI_BASE_URL: GATEWAY_BASE_URL,
         })
 
@@ -499,7 +625,7 @@ describe('/api/analyze-fit success contract', () => {
       (model) => createChatCompletionResponse(model, validFitAssessment),
       async (attemptedModels) => {
         const response = await requestAnalyzeFit({
-          CF_AI_API_KEY: GATEWAY_API_KEY,
+          CF_AI_GATEWAY_TOKEN: GATEWAY_API_KEY,
           CF_AI_BASE_URL: GATEWAY_BASE_URL,
         })
 
@@ -542,7 +668,7 @@ describe('/api/analyze-fit success contract', () => {
           : createChatCompletionResponse(model, JSON.stringify(validFitAssessment)),
       async (attemptedModels) => {
         const response = await requestAnalyzeFit({
-          CF_AI_API_KEY: GATEWAY_API_KEY,
+          CF_AI_GATEWAY_TOKEN: GATEWAY_API_KEY,
           CF_AI_BASE_URL: GATEWAY_BASE_URL,
         })
 
