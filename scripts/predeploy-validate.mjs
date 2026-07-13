@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { loadEnv } from 'vite'
+import { AI_PROVIDER_IDS } from '../shared/models.ts'
 
 // The wrangler.jsonc placeholder that must be replaced with a real account id +
 // gateway slug before the Worker can talk to the AI Gateway.
@@ -19,8 +20,10 @@ const CF_AI_BASE_URL_SENTINEL = 'REPLACE_WITH_'
 // in worker/model-utils.ts): /v1/<account-id>/<gateway-slug>/compat.
 const CF_AI_BASE_URL_API_VERSION = 'v1'
 const CF_AI_BASE_URL_TRANSPORT = 'compat'
+const [AI_PROVIDER_WORKERS, AI_PROVIDER_GOOGLE] = AI_PROVIDER_IDS
 
 const REQUIRED_VAR_NAMES = [
+  'AI_PROVIDER',
   'CF_AI_BASE_URL',
   'SESSION_COOKIE_NAME',
   'SESSION_COOKIE_MAX_AGE_SECONDS',
@@ -38,7 +41,7 @@ const REQUIRED_VAR_NAMES = [
 
 // AI_HEALTH_TOKEN is intentionally NOT required: the health route reads it
 // optionally (see worker/routes/ai-routes.ts), so a deploy without it is valid.
-const REQUIRED_SECRET_NAMES = ['CF_AI_API_KEY', 'SECURITY_HMAC_SECRET']
+const REQUIRED_SECRET_NAMES = ['SECURITY_HMAC_SECRET']
 const TURNSTILE_SECRET_NAME = 'TURNSTILE_SECRET_KEY'
 const TURNSTILE_SITE_KEY_NAME = 'VITE_TURNSTILE_SITE_KEY'
 const BUILD_ENV_MODE = 'production'
@@ -139,6 +142,7 @@ function main() {
 
   const rootConfig = toPlainObject(config)
   const vars = toPlainObject(rootConfig.vars)
+  const aiBinding = toPlainObject(rootConfig.ai)
   const workerName = typeof rootConfig.name === 'string' ? rootConfig.name : ''
   const failures = []
 
@@ -155,6 +159,14 @@ function main() {
     failures.push(`Missing required vars: ${missingVars.join(', ')}`)
   }
 
+  const aiProvider = String(vars.AI_PROVIDER ?? '').trim()
+  if (hasValue(aiProvider) && !AI_PROVIDER_IDS.includes(aiProvider)) {
+    failures.push(`AI_PROVIDER must be one of: ${AI_PROVIDER_IDS.join(', ')}`)
+  }
+  if (aiProvider === AI_PROVIDER_WORKERS && aiBinding.binding !== 'AI') {
+    failures.push('AI_PROVIDER=workers-ai requires the top-level AI binding named "AI"')
+  }
+
   const cfAiBaseUrl = String(vars.CF_AI_BASE_URL ?? '').trim()
   if (cfAiBaseUrl.includes(CF_AI_BASE_URL_SENTINEL)) {
     failures.push(
@@ -169,9 +181,11 @@ function main() {
   }
 
   const requireTurnstile = isTruthyFlag(vars.REQUIRE_TURNSTILE)
-  const requiredSecretNames = requireTurnstile
-    ? [...REQUIRED_SECRET_NAMES, TURNSTILE_SECRET_NAME]
-    : REQUIRED_SECRET_NAMES
+  const requiredSecretNames = [
+    ...REQUIRED_SECRET_NAMES,
+    ...(aiProvider === AI_PROVIDER_GOOGLE ? ['CF_AI_GATEWAY_TOKEN'] : []),
+    ...(requireTurnstile ? [TURNSTILE_SECRET_NAME] : []),
+  ]
 
   if (requireTurnstile && !readTurnstileSiteKey()) {
     failures.push(

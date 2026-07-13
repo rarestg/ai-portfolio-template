@@ -2,12 +2,15 @@
 # (`bun run dev` / `wrangler dev`). `.dev.vars` is gitignored; never commit secrets.
 # These are placeholders only.
 
-# --- Required: AI chat + fit-analysis (Cloudflare AI Gateway) ---
+# --- Required: AI chat + fit-analysis ---
+# Provider switch. workers-ai uses the Worker AI binding; google-gateway keeps
+# the native Google path through AI Gateway.
+AI_PROVIDER=workers-ai
 # AI Gateway locator (compat-shaped URL). Replace the REPLACE_WITH_* segments with
-# your Cloudflare account id and AI Gateway slug. Must match wrangler.jsonc.
+# your Cloudflare account id and AI Gateway slug. Both providers use its gateway id.
 CF_AI_BASE_URL=https://gateway.ai.cloudflare.com/v1/REPLACE_WITH_ACCOUNT_ID/REPLACE_WITH_GATEWAY_SLUG/compat
-# AI Gateway "Authenticated Gateway" token.
-CF_AI_API_KEY=your-ai-gateway-token
+# Required only for AI_PROVIDER=google-gateway: Authenticated Gateway token.
+#CF_AI_GATEWAY_TOKEN=your-ai-gateway-token
 # Secret used to sign session / challenge state. Use a long random string.
 SECURITY_HMAC_SECRET=replace-with-a-long-random-string
 

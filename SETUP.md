@@ -75,12 +75,18 @@ Ask the user to provide their resume in whichever form is easiest:
 - a **Markdown or plain-text paste**, or
 - a **link**.
 
-Then parse it into structured facts.
+Then parse it into structured facts. The resume used for ingestion and the optional PDF published
+on the site are separate concerns: Markdown supplies facts but is not compiled into a new PDF. If
+the user wants a downloadable resume, publish their original PDF in Stage 4 after getting consent.
 
 **Fallbacks (portability):**
 
 - If you cannot read a PDF directly, try a local extractor such as `pdftotext`. If none is
-  available, ask the user to paste the text instead of installing tools silently.
+  available or the extracted layout is unusable, do not install a PDF/LaTeX toolchain or recreate
+  the resume. Ask the user to convert it with [LiteDoc](https://litedoc.xyz/), a browser-based PDF to
+  Markdown tool ([source](https://github.com/0xovo/LiteDoc)), then copy and paste the generated
+  Markdown back into the chat. LiteDoc describes its processing as local to the browser; the user
+  should still review the Markdown for missing, reordered, or OCR-corrupted text before sending it.
 - If a link is private, blocked, or not directly downloadable, ask for a local file or a paste
   instead.
 
@@ -165,10 +171,13 @@ each item must have all of its required fields. `resumePdfPath` is a scalar, so 
 **Also required outside the YAML:** `content/prose/summary.md` must be non-empty, and the favicon
 `public/icon.svg` must exist (it ships with the template; do not delete it).
 
-**Resume PDF (`resumePdfPath`):** put the file in `public/` and set a root-relative path **without**
-the `public/` prefix, e.g. file `public/jordan_ellis_resume.pdf` -> `resumePdfPath: /jordan_ellis_resume.pdf`.
-The value must be a canonical root-relative path (no `/public/...`, no `..`). Confirm with the user
-before copying and publishing a resume PDF, since it becomes publicly downloadable.
+**Bring-your-own resume PDF (`resumePdfPath`):** the site serves an existing PDF; it does not compile
+one from Markdown. If the user wants the header's "Resume PDF" button, confirm that the exact PDF is
+safe to publish, copy it into `public/` with a stable web-safe name (for example,
+`public/jordan_ellis_resume.pdf`), and set `resumePdfPath` to the root-relative path **without** the
+`public/` prefix (`/jordan_ellis_resume.pdf`). The value must be canonical (no `/public/...`, no
+`..`). If the user supplied only Markdown or does not want the original PDF publicly downloadable,
+omit `resumePdfPath`; do not generate a replacement PDF.
 
 **Display limits to be aware of:** the homepage does not show every entry. It surfaces only the
 **first** education's degree (in the stat box), the first **two** leadership entries, the first
@@ -242,12 +251,12 @@ Then iterate with them over a few rounds on the **content and copy**:
 - Are the chat **starter prompts** the questions a recruiter would actually ask?
 - Do the SEO title/description look right in the browser tab?
 
-> **Testing the AI chat / fit-check locally** needs a working AI Gateway configured in `.dev.vars`
-> (`CF_AI_BASE_URL` + `CF_AI_API_KEY` + `SECURITY_HMAC_SECRET`). On a fresh checkout those are not
-> set, so the live AI features will not work locally yet. Either have the user set up `.dev.vars`
-> first (copy `.dev.vars.example` to `.dev.vars` and fill in a real gateway locator, token, and HMAC
-> secret), or treat this preview as UI/content only and defer AI testing to the deployed site in
-> Stage 7.
+> **Testing the AI chat / fit-check locally** uses the default Workers AI binding and needs Wrangler
+> authentication plus `.dev.vars` values for `CF_AI_BASE_URL` and `SECURITY_HMAC_SECRET`. On a fresh
+> checkout those are not set. Copy `.dev.vars.example` to `.dev.vars`, fill in the Gateway locator
+> and HMAC secret, and run `bunx wrangler login`. `CF_AI_GATEWAY_TOKEN` is needed only when
+> `AI_PROVIDER=google-gateway`. Otherwise treat the preview as UI/content only and defer AI testing
+> to the deployed site.
 
 Refine `content/portfolio.yaml` and `content/prose/summary.md`, rerun `bun run content:build`, and
 let the browser hot-reload. Repeat until the user is happy.
@@ -273,11 +282,14 @@ Walk the user through these steps in order. The **USER ACTION** steps are theirs
    `wrangler.jsonc` (`"name"`). Pick it before setting any secrets.
 2. **USER ACTION - create / verify a Cloudflare account** and confirm the account has a `workers.dev`
    subdomain enabled (the dashboard prompts for one on first Workers use).
-3. **USER ACTION - create an AI Gateway and fund inference.** In the Cloudflare dashboard, create an
-   AI Gateway and note its **account id** and **gateway slug**, ensure inference is funded, and create
-   an **Authenticated Gateway** token; that token is what you will set as the `CF_AI_API_KEY` secret.
-   See [`DEPLOYMENT.md`](DEPLOYMENT.md#ai-gateway-setup) for the funding options (Unified Billing or a
-   Google AI Studio BYOK key) and the exact Cloudflare doc links.
+3. **USER ACTION - create an AI Gateway.** In the Cloudflare dashboard, create an AI Gateway and note
+   its **account id** and **gateway slug**. The default `workers-ai` provider uses the Worker `AI`
+   binding and needs no provider key. If the user switches `AI_PROVIDER` to `google-gateway`, they
+   must also fund inference and create an Authenticated Gateway token for `CF_AI_GATEWAY_TOKEN`. For Google
+   BYOK, obtain a key from [Google AI Studio](https://aistudio.google.com/api-keys), then in Cloudflare
+   go to **AI > AI Gateway > select the gateway > Provider Keys > Add API Key**, choose
+   **Google AI Studio**, and save the Google key there. The Google key stays in Cloudflare; it is not
+   `CF_AI_GATEWAY_TOKEN`. See [`DEPLOYMENT.md`](DEPLOYMENT.md#ai-gateway-setup).
 4. **Replace the `CF_AI_BASE_URL` sentinel** in `wrangler.jsonc`. Substitute the `REPLACE_WITH_ACCOUNT_ID`
    and `REPLACE_WITH_GATEWAY_SLUG` segments with the account id and gateway slug from step 3. Keep the
    `/compat` suffix; the predeploy validator refuses to deploy while the sentinel is present.
@@ -287,13 +299,14 @@ Walk the user through these steps in order. The **USER ACTION** steps are theirs
    (creating it), and prints the secret instructions. Note: `deploy:init` publishes **before** secrets
    exist, so the AI chat and fit-check are non-functional until the next steps (the static page still
    renders). It is a one-time bootstrap, not your normal loop.
-7. **USER ACTION - set the required secrets** (the user enters values at the Wrangler prompt; you
+7. **USER ACTION - set the required secret** (the user enters values at the Wrangler prompt; you
    never see them):
 
    ```bash
-   bunx wrangler secret put CF_AI_API_KEY        # the Authenticated Gateway token from step 3
    bunx wrangler secret put SECURITY_HMAC_SECRET # a long random string
    ```
+
+   For `AI_PROVIDER=google-gateway`, also set `CF_AI_GATEWAY_TOKEN` to the Authenticated Gateway token.
 
 8. **USER ACTION - set optional secrets** only if the user wants those features:
    - **SMS contact handoff (Twilio):** `CONTACT_SMS_TO_NUMBER` (the owner's destination number, E.164),
@@ -304,7 +317,7 @@ Walk the user through these steps in order. The **USER ACTION** steps are theirs
    `predeploy:validate` cannot inspect remote secrets, so confirm by hand before deploying:
 
    ```bash
-   bunx wrangler secret list   # expect CF_AI_API_KEY and SECURITY_HMAC_SECRET
+   bunx wrangler secret list   # expect SECURITY_HMAC_SECRET (+ CF_AI_GATEWAY_TOKEN for Google)
    ```
 
 10. **Normal deploy:** run it in the same terminal so the env var is in scope (agent shell calls do

@@ -5,10 +5,10 @@ import {
 } from 'ai-gateway-provider'
 import { createGoogleGenerativeAI } from 'ai-gateway-provider/providers/google'
 import { createUnified } from 'ai-gateway-provider/providers/unified'
-import { getChatModelFallbackChain } from '../shared/models'
+import { createClientFallbackModel, createWorkersAI, type WorkersAI } from 'workers-ai-provider'
+import { getModelIds, parseAiProvider, type ModelCandidates } from '../shared/models'
 
 interface ModelFallbackOptions {
-  candidates?: readonly string[]
   isRetriableError?: (error: unknown) => boolean
   // Cap per-model wall-clock. A model that doesn't respond in time is treated as a
   // retryable failure (fail over to the next model); if it's the last model, the
@@ -16,7 +16,7 @@ interface ModelFallbackOptions {
   // AbortSignal is aborted on timeout so callers that pass it to the model call
   // don't leave an orphaned request running. Intended for one-shot requests, not
   // streaming.
-  perAttemptTimeoutMs?: number
+  perAttemptTimeoutMs?: number | ((model: string) => number)
 }
 
 // Retryable so `withModelFallback` fails over to the next model on timeout.
@@ -57,9 +57,19 @@ const withAttemptTimeout = <T>(
 
 type UnifiedProviderOptions = NonNullable<Parameters<typeof createUnified>[0]>
 
-export interface AiGatewayProviderConfig {
+export interface GoogleGatewayRuntime {
+  provider: 'google-gateway'
+  candidates: ModelCandidates
   gateway: ReturnType<typeof createAiGateway>
 }
+
+export interface WorkersAiRuntime {
+  provider: 'workers-ai'
+  candidates: ModelCandidates
+  workersAI: WorkersAI
+}
+
+export type ModelRuntime = GoogleGatewayRuntime | WorkersAiRuntime
 
 export type GatewayChatStructuredModelOptions = Pick<
   UnifiedProviderOptions,
@@ -92,7 +102,7 @@ const toStatusCode = (error: unknown): number | null => {
 }
 
 // A Cloudflare AI Gateway *authentication* failure — the gateway's own
-// Authenticated-Gateway token (CF_AI_API_KEY) is missing, invalid, or expired —
+// Authenticated-Gateway token (CF_AI_GATEWAY_TOKEN) is missing, invalid, or expired —
 // as distinct from a generic model or upstream-provider error. Match the
 // provider's concrete error class first, with a narrow message fallback for
 // wrapping/version drift; deliberately do NOT match bare "valid api key" text.
@@ -154,7 +164,7 @@ export const resolveAiGatewayApiSettings = ({
   apiKey?: string
   baseURL?: string
 }): AiGatewayAPISettings | undefined => {
-  if (!apiKey || !baseURL) {
+  if (!baseURL) {
     return undefined
   }
 
@@ -182,13 +192,13 @@ export const resolveAiGatewayApiSettings = ({
   }
 }
 
-export const resolveAiGatewayProviderConfig = ({
+export const resolveGoogleGatewayRuntime = ({
   apiKey,
   baseURL,
 }: {
   apiKey?: string
   baseURL?: string
-}): AiGatewayProviderConfig | undefined => {
+}): GoogleGatewayRuntime | undefined => {
   // Treat CF_AI_BASE_URL as a Cloudflare gateway locator. We validate the compat
   // pathname shape, then rebuild the canonical Cloudflare endpoints from the
   // parsed account and gateway ids instead of trusting an arbitrary host.
@@ -198,23 +208,53 @@ export const resolveAiGatewayProviderConfig = ({
   }
 
   return {
+    provider: 'google-gateway',
+    candidates: getModelIds('google-gateway'),
     gateway: createAiGateway(settings),
   }
 }
 
-// Chat/text rides the NATIVE Google provider through the gateway, not the
+export const resolveModelRuntime = ({
+  AI,
+  AI_PROVIDER,
+  CF_AI_GATEWAY_TOKEN,
+  CF_AI_BASE_URL,
+}: {
+  AI?: Ai
+  AI_PROVIDER?: string
+  CF_AI_GATEWAY_TOKEN?: string
+  CF_AI_BASE_URL?: string
+}): ModelRuntime | undefined => {
+  const provider = parseAiProvider(AI_PROVIDER)
+  if (!provider) return undefined
+
+  if (provider === 'google-gateway') {
+    return resolveGoogleGatewayRuntime({
+      apiKey: CF_AI_GATEWAY_TOKEN?.trim(),
+      baseURL: CF_AI_BASE_URL?.trim(),
+    })
+  }
+
+  const settings = resolveAiGatewayApiSettings({ baseURL: CF_AI_BASE_URL?.trim() })
+  if (!AI || !settings) return undefined
+
+  return {
+    provider,
+    candidates: getModelIds(provider),
+    workersAI: createWorkersAI({ binding: AI, gateway: { id: settings.gateway } }),
+  }
+}
+
+// Google chat/text rides the native provider through the gateway, not the
 // unified/compat adapter: compat drops Gemini 3.x thought signatures on tool
 // continuations (@ai-sdk/openai-compatible stores them under
 // providerMetadata.Unified but reads them back only from
 // providerOptions.google.thoughtSignature), so every multi-step tool call
 // came back HTTP 400 "Function call is missing a thought_signature". The
-// fit-analysis structured path deliberately stays on compat — see
-// createGatewayChatStructuredModel.
+// Google fit-analysis structured path deliberately stays on compat.
 // Registry ids stay gateway-prefixed (`google-ai-studio/...`, the gateway
 // provider slug); the native provider addresses bare ids under /models/<id>,
-// so the prefix is stripped here and only here. This helper is Google-only by
-// the shared/models.ts registry invariant — adding a non-Google chat vendor
-// requires adapter selection here.
+// so the prefix is stripped here and only here.
 const google = createGoogleGenerativeAI()
 const GOOGLE_GATEWAY_MODEL_PREFIX = 'google-ai-studio/'
 
@@ -225,46 +265,60 @@ const toNativeGoogleModel = (modelId: string) =>
       : modelId
   )
 
-export const createTextGatewayModel = (
-  provider: AiGatewayProviderConfig,
-  model: string | readonly string[]
-) => {
+export const createTextModel = (runtime: ModelRuntime, model: string | readonly string[]) => {
   const models = typeof model === 'string' ? [model] : [...model]
-  if (models.length === 1) {
-    return provider.gateway.chat(toNativeGoogleModel(models[0]))
+  if (runtime.provider === 'workers-ai') {
+    const workersModels = models.map((modelId) => ({
+      slug: modelId,
+      model: runtime.workersAI(modelId as Parameters<WorkersAI>[0]),
+      transport: 'run' as const,
+    }))
+    // Fallback covers dispatch failure only. Once a stream exists, never splice
+    // another model into its text or tool state.
+    return workersModels.length === 1
+      ? workersModels[0].model
+      : createClientFallbackModel(workersModels)
   }
 
-  return provider.gateway.chat(models.map(toNativeGoogleModel))
+  if (models.length === 1) {
+    return runtime.gateway.chat(toNativeGoogleModel(models[0]))
+  }
+
+  return runtime.gateway.chat(models.map(toNativeGoogleModel))
 }
 
-export const createGatewayChatStructuredModel = (
-  provider: AiGatewayProviderConfig,
+export const createStructuredModel = (
+  runtime: ModelRuntime,
   model: string,
   options: GatewayChatStructuredModelOptions = {}
-) =>
-  // Structured fit-analysis output deliberately stays on the unified/compat
+) => {
+  if (runtime.provider === 'workers-ai') {
+    return runtime.workersAI(model as Parameters<WorkersAI>[0])
+  }
+
+  // Google structured fit-analysis output deliberately stays on unified/compat
   // adapter for its json_schema response_format support — unlike text/chat,
-  // which rides the native Google provider (see createTextGatewayModel) to
+  // which rides the native Google provider (see createTextModel) to
   // preserve Gemini thought signatures. This path intentionally does not
   // expose an inbound pre-parse response hook.
-  provider.gateway.chat(createUnified(options)(model))
+  return runtime.gateway.chat(createUnified(options)(model))
+}
 
 export async function withModelFallback<T>(
-  preferredModel: string | undefined,
+  candidates: ModelCandidates,
   runWithModel: (model: string, abortSignal?: AbortSignal) => Promise<T>,
   options?: ModelFallbackOptions
 ): Promise<T> {
-  const candidates = options?.candidates?.length
-    ? [...options.candidates]
-    : getChatModelFallbackChain(preferredModel)
   let lastError: unknown
 
   for (const [index, model] of candidates.entries()) {
     try {
-      return await (options?.perAttemptTimeoutMs
-        ? withAttemptTimeout(model, options.perAttemptTimeoutMs, (signal) =>
-            runWithModel(model, signal)
-          )
+      const timeoutMs =
+        typeof options?.perAttemptTimeoutMs === 'function'
+          ? options.perAttemptTimeoutMs(model)
+          : options?.perAttemptTimeoutMs
+      return await (timeoutMs
+        ? withAttemptTimeout(model, timeoutMs, (signal) => runWithModel(model, signal))
         : runWithModel(model))
     } catch (error) {
       lastError = error

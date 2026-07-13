@@ -26,9 +26,10 @@
     "prepare": "lefthook install",
     "predeploy:validate": "bun --no-env-file scripts/predeploy-validate.mjs",
     "smoke:ai": "bun --no-env-file scripts/smoke-ai-health.mjs",
+    "smoke:ai:online": "bun --no-env-file scripts/smoke-ai-online.ts",
     "deploy:dry-run": "bun run predeploy:validate && bun run build && bunx wrangler deploy --dry-run --strict",
     "deploy": "bun run predeploy:validate && bun run build && bunx wrangler deploy --strict && bun run smoke:ai",
-    "deploy:init": "bun run predeploy:validate && bun run build && bunx wrangler deploy --strict && echo 'First deploy done. Now set your Worker secrets: bunx wrangler secret put CF_AI_API_KEY (also SECURITY_HMAC_SECRET; add TURNSTILE_SECRET_KEY if REQUIRE_TURNSTILE=true, and the Twilio secrets for SMS). Then set SMOKE_BASE_URL to your workers.dev URL and run: bun run smoke:ai' && (bun run smoke:ai || echo 'Smoke check did not pass yet (expected before secrets and SMOKE_BASE_URL are set).')",
+    "deploy:init": "bun run predeploy:validate && bun run build && bunx wrangler deploy --strict && echo 'First deploy done. Now set SECURITY_HMAC_SECRET (also CF_AI_GATEWAY_TOKEN only for AI_PROVIDER=google-gateway; add TURNSTILE_SECRET_KEY if REQUIRE_TURNSTILE=true, and the Twilio secrets for SMS). Then set SMOKE_BASE_URL to your workers.dev URL and run: bun run smoke:ai' && (bun run smoke:ai || echo 'Smoke check did not pass yet (expected before secrets and SMOKE_BASE_URL are set).')",
     "cf-typegen": "bunx wrangler types"
   },
   "dependencies": {
@@ -55,12 +56,13 @@
     "react-router-dom": "6.30.0",
     "tailwind-merge": "^3.3.1",
     "tailwindcss-animate": "^1.0.7",
+    "workers-ai-provider": "3.3.1",
     "yaml": "^2.8.2",
     "zod": "4.3.6"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^1.17.1",
-    "@cloudflare/workers-types": "^4.20250424.0",
+    "@cloudflare/workers-types": "5.20260713.1",
     "@eslint/js": "^9.22.0",
     "@happy-dom/global-registrator": "^20.10.6",
     "@types/node": "^22.15.3",

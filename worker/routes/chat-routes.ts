@@ -1,15 +1,16 @@
 import {
   convertToModelMessages,
   createIdGenerator,
+  createUIMessageStreamResponse,
   MessageConversionError,
   stepCountIs,
   streamText,
   type ModelMessage,
   type UIMessage,
+  type UIMessageChunk,
 } from 'ai'
 import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { SYSTEM_PROMPTS } from '../../shared/ai-prompts'
-import { DEFAULT_CHAT_MODEL, getChatModelFallbackChain } from '../../shared/models'
 import { CONTACT_HANDOFF_PENDING_TTL_MS } from '../app-controller'
 import { normalizeChatHistoryForModel } from '../chat-history-normalize'
 import { safeValidateChatMessages } from '../chat-message-validation'
@@ -21,11 +22,7 @@ import {
   type ContactHandoffEnv,
 } from '../contact-handoff'
 import { claimContactHandoffDispatch, settleContactHandoffDispatch, type Env } from '../core-utils'
-import {
-  createTextGatewayModel,
-  logAiFailure,
-  resolveAiGatewayProviderConfig,
-} from '../model-utils'
+import { createTextModel, logAiFailure, resolveModelRuntime } from '../model-utils'
 import {
   applyResponseHeaders,
   evaluateRateLimit,
@@ -426,11 +423,8 @@ const registerChatRoute = (
         return jsonChatRouteFailure(c, { status: 400, error: 'Invalid request body' })
       }
 
-      const provider = resolveAiGatewayProviderConfig({
-        apiKey: c.env.CF_AI_API_KEY?.trim(),
-        baseURL: c.env.CF_AI_BASE_URL?.trim(),
-      })
-      if (!provider) {
+      const runtime = resolveModelRuntime(c.env)
+      if (!runtime) {
         return jsonChatRouteFailure(c, { status: 503, error: 'AI integration is not configured' })
       }
 
@@ -499,7 +493,7 @@ const registerChatRoute = (
       const result = streamText({
         // Fallback stays inside AI Gateway via the shared ordered model chain.
         // Per-session model preference died with the DO: always default chain.
-        model: createTextGatewayModel(provider, getChatModelFallbackChain(DEFAULT_CHAT_MODEL)),
+        model: createTextModel(runtime, runtime.candidates),
         system: CHAT_SYSTEM_PROMPT,
         messages: modelMessages,
         stopWhen: [stepCountIs(CHAT_MAX_TOOL_STEPS)],
@@ -513,21 +507,33 @@ const registerChatRoute = (
         ]),
       })
 
-      const response = result.toUIMessageStreamResponse({
-        originalMessages: validatedMessages,
-        generateMessageId: CHAT_MESSAGE_ID_GENERATOR,
-        // Streamed generation errors: keep the greppable gateway-auth log
-        // distinct from generic model failures, and return a friendly
-        // client-visible errorText (ported from the DO's onError).
-        onError: (error) => {
-          const authFailure = logAiFailure('chat stream', error, '[chat-route] chat stream error')
-          if (authFailure) {
-            return 'The AI service is temporarily unavailable. Please try again shortly.'
-          }
+      const stream = result
+        .toUIMessageStream({
+          originalMessages: validatedMessages,
+          generateMessageId: CHAT_MESSAGE_ID_GENERATOR,
+          // Suppress deltas here; the transform below also removes SDK framing.
+          sendReasoning: false,
+          // Streamed generation errors: keep the greppable gateway-auth log
+          // distinct from generic model failures, and return a friendly
+          // client-visible errorText (ported from the DO's onError).
+          onError: (error) => {
+            const authFailure = logAiFailure('chat stream', error, '[chat-route] chat stream error')
+            if (authFailure) {
+              return 'The AI service is temporarily unavailable. Please try again shortly.'
+            }
 
-          return 'Something went wrong generating a reply. Please try again.'
-        },
-      })
+            return 'Something went wrong generating a reply. Please try again.'
+          },
+        })
+        .pipeThrough(
+          new TransformStream<UIMessageChunk, UIMessageChunk>({
+            transform(chunk, controller) {
+              if (!chunk.type.startsWith('reasoning-')) controller.enqueue(chunk)
+            },
+          })
+        )
+
+      const response = createUIMessageStreamResponse({ stream })
       response.headers.set('Cache-Control', 'no-store')
       appendPendingResponseHeaders(c, response)
       return response

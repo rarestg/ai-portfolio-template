@@ -7,6 +7,41 @@ driven from two content files so you never touch the app code to personalize it.
 The template ships with a fictional "Jordan Ellis" persona so it runs green out of the box. Replace
 that content with your own (an agent can do it for you) and deploy.
 
+## See it in action
+
+<table>
+  <tr>
+    <td colspan="6" align="center">
+      <a href="docs/images/portfolio/landing.png"><img src="docs/images/portfolio/landing.png" alt="Personalized portfolio landing page" width="100%"></a><br>
+      <sub><b>Personalized landing page:</b> experience, proof points, and calls to action at a glance.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <a href="docs/images/portfolio/chat-1.png"><img src="docs/images/portfolio/chat-1.png" alt="AI recruiter chat answering a question about experience" width="100%"></a><br>
+      <sub><b>Grounded answers:</b> ask about experience, projects, or role fit.</sub>
+    </td>
+    <td colspan="2" align="center">
+      <a href="docs/images/portfolio/chat-2-tool.png"><img src="docs/images/portfolio/chat-2-tool.png" alt="AI recruiter chat showing a weather tool result" width="100%"></a><br>
+      <sub><b>Live tools:</b> structured tool results render directly in the conversation.</sub>
+    </td>
+    <td colspan="2" align="center">
+      <a href="docs/images/portfolio/chat-3-tool.png"><img src="docs/images/portfolio/chat-3-tool.png" alt="AI recruiter chat showing a simulated contact handoff" width="100%"></a><br>
+      <sub><b>Contact handoff:</b> turn recruiter interest into a direct follow-up.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="3" align="center">
+      <a href="docs/images/portfolio/jd-input.png"><img src="docs/images/portfolio/jd-input.png" alt="Job description fit-check input" width="100%"></a><br>
+      <sub><b>Paste a job description:</b> provide the full posting for a useful comparison.</sub>
+    </td>
+    <td colspan="3" align="center">
+      <a href="docs/images/portfolio/jd-output.png"><img src="docs/images/portfolio/jd-output.png" alt="Evidence-backed job fit assessment" width="100%"></a><br>
+      <sub><b>Get an honest assessment:</b> see evidence, gaps, confidence, and a recommended next step.</sub>
+    </td>
+  </tr>
+</table>
+
 ## Set it up with your agent
 
 The fastest path is to let an AI coding agent (Claude Code or OpenAI Codex) personalize and deploy
@@ -18,6 +53,12 @@ Read SETUP.md and guide me through setting up this portfolio.
 
 [`SETUP.md`](SETUP.md) is the interactive builder guide: it interviews you, ingests your resume,
 writes the content, validates, previews locally, and walks you through the Cloudflare deploy.
+
+Bring your own resume as a PDF path, text, or Markdown. If your agent cannot extract a PDF cleanly,
+use [LiteDoc](https://litedoc.xyz/) ([source](https://github.com/0xovo/LiteDoc)) to convert it locally
+in your browser, review the result, and paste the Markdown into the agent chat. To show the original
+PDF on the portfolio, the setup flow copies it into `public/` only after you approve publishing it;
+the template does not generate a new PDF from Markdown.
 
 ## Features
 
@@ -79,6 +120,7 @@ Open `http://localhost:3000` (override with `PORT`). The `predev` hook regenerat
 | `bun run deploy:init`        | One-time fresh-account first publish (creates the Worker).          |
 | `bun run deploy`             | Validate + build + `wrangler deploy` + post-deploy AI health smoke. |
 | `bun run smoke:ai`           | Probe `GET /api/health/ai` on a deployed URL.                       |
+| `bun run smoke:ai:online`    | Opt-in live health, chat/tool, and structured-fit verification.     |
 
 ## Environment variables
 
@@ -87,8 +129,9 @@ commit secrets. See [`DEPLOYMENT.md`](DEPLOYMENT.md) for the full "what lives wh
 
 | Variable                                                                                 | Required?                        | Where                                        |
 | ---------------------------------------------------------------------------------------- | -------------------------------- | -------------------------------------------- |
+| `AI_PROVIDER`                                                                            | Required                         | `wrangler.jsonc` var; `.dev.vars` locally.   |
 | `CF_AI_BASE_URL`                                                                         | Required                         | `wrangler.jsonc` var; `.dev.vars` locally.   |
-| `CF_AI_API_KEY`                                                                          | Required                         | Secret / `.dev.vars` (AI Gateway token).     |
+| `CF_AI_GATEWAY_TOKEN`                                                                    | Google provider only             | Secret / `.dev.vars` (AI Gateway token).     |
 | `SECURITY_HMAC_SECRET`                                                                   | Required                         | Secret / `.dev.vars` (signs tenant cookies). |
 | `REQUIRE_TURNSTILE`                                                                      | Required var (`"false"` default) | `wrangler.jsonc` var.                        |
 | `VITE_TURNSTILE_SITE_KEY`                                                                | If Turnstile enabled             | Build-time env (`.env.local` / shell).       |
@@ -97,11 +140,15 @@ commit secrets. See [`DEPLOYMENT.md`](DEPLOYMENT.md) for the full "what lives wh
 | `AI_HEALTH_TOKEN`                                                                        | Optional                         | Secret; gates `GET /api/health/ai` if set.   |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`                                          | Optional (deploy auth)           | Shell / CI (not runtime bindings).           |
 
-`CF_AI_BASE_URL` is a Cloudflare AI Gateway locator: the Worker parses this compat-shaped URL for
-the account and gateway ids, then routes live AI traffic through the universal gateway path. Keep
-the `/compat` suffix; the parser rejects other shapes. The value in `wrangler.jsonc` ships as a
-sentinel (`REPLACE_WITH_ACCOUNT_ID` / `REPLACE_WITH_GATEWAY_SLUG`) that you must replace before
-deploying.
+`AI_PROVIDER` selects `workers-ai` (Gemma 4 with GLM-4.7-Flash fallback through the `AI` binding) or
+`google-gateway` (the native Gemini path). Provider-specific model chains live in
+`shared/models.ts`; routes do not change when switching. `CF_AI_BASE_URL` is the Gateway locator
+both paths use. Keep its `/compat` suffix. `CF_AI_GATEWAY_TOKEN` is required only for Google.
+
+For Google BYOK, create a [Google AI Studio key](https://aistudio.google.com/api-keys), then store it
+in Cloudflare under **AI > AI Gateway > select the gateway > Provider Keys > Add API Key > Google AI
+Studio**. Do not put the Google key in `CF_AI_GATEWAY_TOKEN`; that secret holds the separate Cloudflare
+Authenticated Gateway token. See [DEPLOYMENT.md](DEPLOYMENT.md#ai-gateway-setup).
 
 ## API surface
 

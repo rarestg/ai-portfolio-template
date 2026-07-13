@@ -26,18 +26,26 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "!/api/docs/*"],
   },
+  "ai": {
+    "binding": "AI",
+    "remote": true,
+  },
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,
   },
-  // Secrets expected via Wrangler for the recruiter SMS contact flow:
-  // CF_AI_API_KEY, SECURITY_HMAC_SECRET, CONTACT_SMS_TO_NUMBER,
+  // Secrets expected via Wrangler: SECURITY_HMAC_SECRET plus contact-flow
+  // secrets below. CF_AI_GATEWAY_TOKEN is needed only for google-gateway.
+  // CONTACT_SMS_TO_NUMBER,
   // TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
   "vars": {
+    // One switch selects the provider-specific model chain. Workers AI uses the
+    // AI binding; google-gateway preserves the native Google + Gateway path.
+    "AI_PROVIDER": "workers-ai",
     // CF_AI_BASE_URL is a Cloudflare AI Gateway locator. The Worker parses this
-    // compat-shaped URL to extract the account and gateway ids, then rebuilds the
-    // canonical gateway endpoints and routes live traffic through the universal
-    // gateway.chat path. The compat suffix is the required locator shape. Replace
+    // compat-shaped URL to extract the account and gateway ids. Each runtime uses
+    // the gateway id through its native transport. The compat suffix is the
+    // required locator shape. Replace
     // the REPLACE_WITH_* segments with your Cloudflare account id and AI Gateway
     // slug before deploying (predeploy-validate refuses to deploy the sentinel).
     "CF_AI_BASE_URL": "https://gateway.ai.cloudflare.com/v1/REPLACE_WITH_ACCOUNT_ID/REPLACE_WITH_GATEWAY_SLUG/compat",

@@ -1,39 +1,36 @@
 # AI Model Strategy
 
-The current model policy for the repo. The single runtime source of truth for model order is
-[`../shared/models.ts`](../shared/models.ts).
+The runtime source of truth for provider selection and model order is
+[`../shared/models.ts`](../shared/models.ts). Set the non-secret `AI_PROVIDER` Worker var to switch
+the whole app; chat, fit analysis, and health routes share the selected provider profile.
 
-## Model order
+## Provider profiles
 
-Chat and fit analysis share one ordered fallback chain:
+| `AI_PROVIDER`    | Model order                                                             | Runtime path                                   |
+| ---------------- | ----------------------------------------------------------------------- | ---------------------------------------------- |
+| `workers-ai`     | `@cf/google/gemma-4-26b-a4b-it`, then `@cf/zai-org/glm-4.7-flash`       | Workers AI `AI` binding through the Gateway ID |
+| `google-gateway` | `google-ai-studio/gemini-3.1-flash-lite`, then `gemini-3-flash-preview` | Native Google through Cloudflare AI Gateway    |
 
-| Role     | Model ID                                  | Notes                                |
-| -------- | ----------------------------------------- | ------------------------------------ |
-| Primary  | `google-ai-studio/gemini-3.1-flash-lite`  | Default across chat and fit analysis |
-| Fallback | `google-ai-studio/gemini-3-flash-preview` | Shared backup                        |
+Fallback never crosses providers. Workers chat falls back only when dispatch fails before returning
+a stream; it never splices a second model into an established stream. Workers fit and health use
+app-side fallback. Workers fit cancels with the incoming request and caps each of its two model
+attempts at 30 seconds. Google keeps Gateway-native chat fallback and app-side fit fallback. To
+change order or ids, edit `shared/models.ts`. Routes remain unchanged.
 
-`FIT_ANALYSIS_MODELS` intentionally reuses the same ids as chat. To change the order or ids within
-the current provider, edit `shared/models.ts`. Switching to a non-Google provider also needs adapter
-work in [`../worker/model-utils.ts`](../worker/model-utils.ts).
+## Runtime seam
 
-## Two transport paths, one SDK
+[`../worker/model-utils.ts`](../worker/model-utils.ts) resolves a discriminated runtime and exposes
+provider-neutral text and structured-model helpers:
 
-Both paths go through the Cloudflare AI Gateway (`CF_AI_BASE_URL` locator) using the AI SDK, but they
-deliberately differ:
+- Workers AI uses `workers-ai-provider` for streaming, tools, and structured output. The `AI`
+  binding authorizes inference; `CF_AI_GATEWAY_TOKEN` is not used.
+- Google chat uses the native Google wire to preserve Gemini thought signatures across tool
+  continuations. Google fit analysis keeps the compat structured-output path.
 
-- **Chat** ([`../worker/routes/chat-routes.ts`](../worker/routes/chat-routes.ts)) uses the AI Gateway
-  text path on the **native Google provider wire**. The unified/compat adapter drops Gemini thought
-  signatures on tool continuations, which made multi-step tool calls fail, so chat avoids it.
-- **Fit** ([`../worker/routes/ai-routes.ts`](../worker/routes/ai-routes.ts)) uses the AI Gateway
-  `gateway-chat` **structured path** on the compat wire, sending provider-side `json_schema` and
-  staying strict against [`../shared/fit-analysis.ts`](../shared/fit-analysis.ts). Single-shot
-  generation is unaffected by the thought-signature issue, and native Google's
-  JSON-Schema-to-OpenAPI conversion would regress the strict fit schema. The one-shot route keeps
-  app-side fallback and `maxRetries: 0`.
-
-`CF_AI_API_KEY` is the live auth surface for both.
+Both profiles parse `CF_AI_BASE_URL` as a Gateway locator. `CF_AI_GATEWAY_TOKEN` is server-side and
+required only for `google-gateway`.
 
 ## Related docs
 
 - AI transport in the whole-system map: [architecture.md](./architecture.md)
-- Fit-analysis structured-output contract: [structured-output-prompt-guidelines.md](./structured-output-prompt-guidelines.md)
+- Fit-analysis contract: [structured-output-prompt-guidelines.md](./structured-output-prompt-guidelines.md)

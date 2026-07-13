@@ -27,7 +27,7 @@ Cloudflare Worker — Hono app  (worker/index.ts → worker/userRoutes.ts)
   └─ POST /api/client-errors           client error sink (metered)
                              │  streamText + tools
                              ▼
-               AI Gateway  (CF_AI_BASE_URL locator → gateway.chat)
+       selected model runtime  (AI_PROVIDER → Workers AI or native Google)
                              ▼
                model order from shared/models.ts
 
@@ -66,10 +66,11 @@ sanitizes/validates it, runs `streamText`, assembles the prompt, and exposes too
 tools [`worker/chat-tools.ts`](../worker/chat-tools.ts) +
 [`shared/chat-tools.ts`](../shared/chat-tools.ts)._
 
-**AI transport.** All live AI traffic goes through the Cloudflare AI Gateway. `CF_AI_BASE_URL` is a
-compat-shaped **locator** the Worker parses for account/gateway ids, then routes over the universal
-`gateway.chat(...)` path. _Canonical: [`worker/model-utils.ts`](../worker/model-utils.ts),
-[`shared/models.ts`](../shared/models.ts). Model policy: [`ai-model-strategy.md`](./ai-model-strategy.md)._
+**AI transport.** `AI_PROVIDER` selects a provider profile without changing routes. `workers-ai`
+uses the Worker `AI` binding with Gemma primary and GLM fallback; `google-gateway` preserves the
+native Google/compat split. Both use `CF_AI_BASE_URL` as the Cloudflare AI Gateway locator. _Canonical:
+[`worker/model-utils.ts`](../worker/model-utils.ts), [`shared/models.ts`](../shared/models.ts). Model
+policy: [`ai-model-strategy.md`](./ai-model-strategy.md)._
 
 **Helper route (fit).** `/api/analyze-fit` (one-shot provider-side `json_schema`, strict against the
 shared fit schema) shares the model order with chat but keeps app-side fallback and `maxRetries: 0`.
